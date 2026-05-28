@@ -1,0 +1,72 @@
+const { GoogleGenAI } = require("@google/genai");
+
+async function withRetry(fn, retries = 3, delayMs = 3000) {
+  for (let i = 0; i < retries; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const is503 = err?.message?.includes("503") || err?.message?.includes("UNAVAILABLE");
+      if (is503 && i < retries - 1) {
+        console.log("  Gemini overloaded, retrying in " + (delayMs / 1000) + "s... (attempt " + (i + 2) + "/" + retries + ")");
+        await new Promise((res) => setTimeout(res, delayMs));
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function extractTasks(transcript) {
+
+  const ai = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+  });
+
+  const prompt = [
+    "You are an expert meeting assistant analyzing a conversation transcript.",
+    "",
+    "STEP 1 - Identify all speakers (names before the colon, e.g. Komal Jha: ...)",
+    "STEP 2 - Identify who is the ORGANIZER giving instructions",
+    "STEP 3 - Identify who is being ASSIGNED tasks",
+    "STEP 4 - Extract tasks assigned to each person",
+    "",
+    "ASSIGNMENT RULES:",
+    "- If person A tells person B to do something, owner is person B",
+    "- If someone says you should, can you, please do, your task is, the person being spoken TO is the owner",
+    "- If someone says I will, I'll, I can do, that speaker is the owner",
+    "- Use the EXACT full name as it appears in the transcript",
+    "- Only use Unassigned if truly impossible to determine",
+    "",
+    "TASK RULES:",
+    "- Maximum 8 words per task",
+    "- Start with a verb like Create, Watch, Research, Review, Build",
+    "- No filler words",
+    "",
+    "DEADLINE RULES:",
+    "- Extract exact dates or timeframes mentioned",
+    "- If none, use Not specified",
+    "",
+    "Return ONLY valid JSON array, no markdown:",
+    '[{"owner":"Exact Name","task":"Short verb-first task","deadline":"date or Not specified"}]',
+    "",
+    "Transcript:",
+    transcript,
+  ].join("\n");
+
+  return await withRetry(async () => {
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: prompt,
+    });
+
+    const text = response.text;
+    const cleanedText = text
+      .replace(/```json/g, "")
+      .replace(/```/g, "")
+      .trim();
+
+    return JSON.parse(cleanedText);
+  });
+}
+
+module.exports = extractTasks;
