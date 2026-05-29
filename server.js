@@ -12,6 +12,24 @@ app.use(express.json());
 
 const TOKEN_PATH = "./tokens.json";
 
+const PROCESSED_PATH = "./processed.json";
+
+function getProcessedDocs() {
+  if (!fs.existsSync(PROCESSED_PATH)) return {};
+  return JSON.parse(fs.readFileSync(PROCESSED_PATH));
+}
+
+function markDocAsProcessed(fileId, fileName) {
+  const processed = getProcessedDocs();
+  processed[fileId] = { fileName, processedAt: new Date().toISOString() };
+  fs.writeFileSync(PROCESSED_PATH, JSON.stringify(processed, null, 2));
+}
+
+function isAlreadyProcessed(fileId) {
+  const processed = getProcessedDocs();
+  return !!processed[fileId];
+}
+
 // GOOGLE OAUTH CLIENT
 const oauth2Client = new google.auth.OAuth2(
   process.env.GOOGLE_CLIENT_ID,
@@ -107,10 +125,19 @@ async function processMeetingTranscript(checkRecent = false) {
     transcriptText = extractTextFromContent(doc.data.body.content);
   }
 
-  if (!transcriptText?.trim()) return null;
+ if (!transcriptText?.trim()) return null;
+
+  // ── DUPLICATE CHECK ──
+  if (isAlreadyProcessed(meetingFile.id)) {
+    console.log(`  ⏭ Already processed "${meetingFile.name}" — skipping.`);
+    return null;
+  }
 
   const tasks = await extractTasks(transcriptText);
   await postTasksToChannel(meetingFile.name, tasks);
+
+  // Mark as processed so we never post this doc again
+  markDocAsProcessed(meetingFile.id, meetingFile.name);
 
   return { fileName: meetingFile.name, tasks };
 }
