@@ -80,7 +80,7 @@ async function processUserDrive(userId, tokens, checkRecent = false, forceReproc
   let query = "mimeType='application/vnd.google-apps.document' and trashed=false";
   if (checkRecent) {
     const since = new Date(Date.now() - 35 * 60 * 1000).toISOString();
-    query += ` and modifiedTime > '${since}'`;
+    query += ` and (modifiedTime > '${since}' or createdTime > '${since}')`;
   }
 
   const response = await drive.files.list({
