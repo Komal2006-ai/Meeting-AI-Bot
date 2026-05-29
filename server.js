@@ -2,48 +2,19 @@ require("dotenv").config();
 
 const express = require("express");
 const { google } = require("googleapis");
-const fs = require("fs");
 const cron = require("node-cron");
 const { postTasksToChannel } = require("./services/slackService");
 const extractTasks = require("./services/aiService");
+const {
+  saveUserTokens,
+  getUserTokens,
+  getAllUserTokens,
+  isDocProcessed,
+  markDocProcessed,
+} = require("./services/firebaseService");
 
 const app = express();
 app.use(express.json());
-
-const TOKEN_PATH = "./tokens.json";
-
-const PROCESSED_PATH = "./processed.json";
-
-function getProcessedDocs() {
-  if (!fs.existsSync(PROCESSED_PATH)) return {};
-  return JSON.parse(fs.readFileSync(PROCESSED_PATH));
-}
-
-function markDocAsProcessed(fileId, fileName) {
-  const processed = getProcessedDocs();
-  processed[fileId] = { fileName, processedAt: new Date().toISOString() };
-  fs.writeFileSync(PROCESSED_PATH, JSON.stringify(processed, null, 2));
-}
-
-function isAlreadyProcessed(fileId) {
-  const processed = getProcessedDocs();
-  return !!processed[fileId];
-}
-
-// GOOGLE OAUTH CLIENT
-const oauth2Client = new google.auth.OAuth2(
-  process.env.GOOGLE_CLIENT_ID,
-  process.env.GOOGLE_CLIENT_SECRET,
-  process.env.GOOGLE_REDIRECT_URI
-);
-
-// Bootstrap tokens from env on cloud (no tokens.json needed)
-if (!fs.existsSync(TOKEN_PATH) && process.env.GOOGLE_REFRESH_TOKEN) {
-  const tokens = { refresh_token: process.env.GOOGLE_REFRESH_TOKEN };
-  oauth2Client.setCredentials(tokens);
-  fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2));
-  console.log("✓ Tokens seeded from env");
-}
 
 const scopes = [
   "https://www.googleapis.com/auth/drive.readonly",
@@ -51,18 +22,72 @@ const scopes = [
 ];
 
 // ─────────────────────────────────────────────
-// CORE LOGIC — reusable by both route and scheduler
+// Create OAuth client for a specific user
 // ─────────────────────────────────────────────
-async function processMeetingTranscript(checkRecent = false) {
-  if (!fs.existsSync(TOKEN_PATH)) throw new Error("Not logged in.");
+function createOAuthClient() {
+  return new google.auth.OAuth2(
+    process.env.GOOGLE_CLIENT_ID,
+    process.env.GOOGLE_CLIENT_SECRET,
+    process.env.GOOGLE_REDIRECT_URI
+  );
+}
 
-  const tokens = JSON.parse(fs.readFileSync(TOKEN_PATH));
+// ─────────────────────────────────────────────
+// LOGIN ROUTE — /auth/google?user=komal
+// ─────────────────────────────────────────────
+app.get("/auth/google", (req, res) => {
+  const userId = req.query.user;
+  if (!userId) return res.status(400).send("❌ Missing ?user= parameter. Use /auth/google?user=komal");
+
+  const oauth2Client = createOAuthClient();
+  const url = oauth2Client.generateAuthUrl({
+    access_type: "offline",
+    prompt: "consent",
+    scope: scopes,
+    state: userId, // pass userId through OAuth flow
+  });
+  res.redirect(url);
+});
+
+// ─────────────────────────────────────────────
+// CALLBACK ROUTE
+// ─────────────────────────────────────────────
+app.get("/auth/google/callback", async (req, res) => {
+  try {
+    const userId = req.query.state;
+    if (!userId) return res.status(400).send("❌ Missing user state");
+
+    const oauth2Client = createOAuthClient();
+    const { tokens } = await oauth2Client.getToken(req.query.code);
+
+    // Save tokens to Firebase under this user's ID
+    await saveUserTokens(userId, tokens);
+
+    console.log(`✓ Tokens saved for user: ${userId}`);
+    res.send(`✅ Google Login Success for ${userId}! You can close this tab.`);
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// PROCESS ONE USER'S DRIVE
+// ─────────────────────────────────────────────
+async function processUserDrive(userId, tokens, checkRecent = false) {
+  const oauth2Client = createOAuthClient();
   oauth2Client.setCredentials(tokens);
+
+  // Auto-save refreshed tokens
+  oauth2Client.on("tokens", async (newTokens) => {
+    const merged = { ...tokens, ...newTokens };
+    await saveUserTokens(userId, merged);
+    console.log(`  ✓ Refreshed tokens saved for ${userId}`);
+  });
 
   const drive = google.drive({ version: "v3", auth: oauth2Client });
   const docs = google.docs({ version: "v1", auth: oauth2Client });
 
-  // Build query — if checkRecent, only look at docs from last 35 mins
   let query = "mimeType='application/vnd.google-apps.document' and trashed=false";
   if (checkRecent) {
     const since = new Date(Date.now() - 35 * 60 * 1000).toISOString();
@@ -80,18 +105,23 @@ async function processMeetingTranscript(checkRecent = false) {
   });
 
   const files = response.data.files;
-  console.log(`Files found: ${files.map(f => f.name)}`);
+  console.log(`  [${userId}] Files found: ${files.length}`);
 
   if (!files.length) {
-    console.log("  No new docs in last 35 mins — skipping.");
+    console.log(`  [${userId}] No new docs — skipping.`);
     return null;
   }
 
-  // Find doc with transcript content
   let transcriptText = "";
   let meetingFile = null;
 
   for (const file of files) {
+    // Skip already processed docs
+    if (await isDocProcessed(file.id)) {
+      console.log(`  [${userId}] Already processed "${file.name}" — skipping.`);
+      continue;
+    }
+
     try {
       const doc = await docs.documents.get({
         documentId: file.id,
@@ -105,7 +135,7 @@ async function processMeetingTranscript(checkRecent = false) {
         const speakerPattern = /[A-Z][a-z]+ [A-Z][a-z]+:/;
 
         if (tabText.length > 500 && speakerPattern.test(tabText)) {
-          console.log(`  ✓ Found transcript in: "${file.name}"`);
+          console.log(`  [${userId}] ✓ Found transcript: "${file.name}"`);
           meetingFile = file;
           transcriptText = tabText;
           break;
@@ -113,40 +143,48 @@ async function processMeetingTranscript(checkRecent = false) {
       }
       if (transcriptText) break;
     } catch (err) {
-      console.log(`  ✗ Error reading "${file.name}": ${err.message}`);
+      console.log(`  [${userId}] ✗ Error reading "${file.name}": ${err.message}`);
     }
   }
 
-  // Fallback: read body of latest doc
-  if (!transcriptText && !checkRecent) {
-    console.log("  No transcript tab found, reading latest doc body...");
-    meetingFile = files[0];
-    const doc = await docs.documents.get({ documentId: meetingFile.id });
-    transcriptText = extractTextFromContent(doc.data.body.content);
-  }
-
- if (!transcriptText?.trim()) return null;
-
-  // ── DUPLICATE CHECK ──
-  if (isAlreadyProcessed(meetingFile.id)) {
-    console.log(`  ⏭ Already processed "${meetingFile.name}" — skipping.`);
-    return null;
-  }
+  if (!transcriptText?.trim()) return null;
 
   const tasks = await extractTasks(transcriptText);
   await postTasksToChannel(meetingFile.name, tasks);
-
-  // Mark as processed so we never post this doc again
-  markDocAsProcessed(meetingFile.id, meetingFile.name);
+  await markDocProcessed(meetingFile.id, meetingFile.name);
 
   return { fileName: meetingFile.name, tasks };
 }
 
 // ─────────────────────────────────────────────
+// PROCESS ALL USERS
+// ─────────────────────────────────────────────
+async function processAllUsers(checkRecent = false) {
+  const users = await getAllUserTokens();
+
+  if (!users.length) {
+    console.log("  No users logged in yet.");
+    return;
+  }
+
+  console.log(`  Processing ${users.length} user(s)...`);
+
+  for (const { userId, tokens } of users) {
+    try {
+      console.log(`\n  Checking drive for: ${userId}`);
+      const result = await processUserDrive(userId, tokens, checkRecent);
+      if (result) {
+        console.log(`  ✅ [${userId}] Posted ${result.tasks.length} tasks`);
+      }
+    } catch (err) {
+      console.log(`  ✗ [${userId}] Error: ${err.message}`);
+    }
+  }
+}
+
+// ─────────────────────────────────────────────
 // SCHEDULER — every 30 mins, 9am-8pm, Mon-Fri IST
 // ─────────────────────────────────────────────
-// IST = UTC+5:30 → 9am IST = 3:30 UTC, 8pm IST = 14:30 UTC
-// Cron: minute hour * * day (0=Sun, 1=Mon ... 5=Fri)
 cron.schedule("*/30 3-14 * * 1-5", async () => {
   const now = new Date();
   const istHour = (now.getUTCHours() + 5) % 24;
@@ -156,12 +194,7 @@ cron.schedule("*/30 3-14 * * 1-5", async () => {
   console.log(`\n⏰ Scheduler running at ${istTime} IST`);
 
   try {
-    const result = await processMeetingTranscript(true);
-    if (result) {
-      console.log(`  ✅ Scheduler posted ${result.tasks.length} tasks from "${result.fileName}"`);
-    } else {
-      console.log("  ⏭ No new transcript found — skipping.");
-    }
+    await processAllUsers(true);
   } catch (err) {
     console.log("  ✗ Scheduler error:", err.message);
   }
@@ -170,73 +203,26 @@ cron.schedule("*/30 3-14 * * 1-5", async () => {
 });
 
 // ─────────────────────────────────────────────
-// LOGIN ROUTE
-// ─────────────────────────────────────────────
-app.get("/auth/google", (req, res) => {
-  const url = oauth2Client.generateAuthUrl({
-    access_type: "offline",
-    prompt: "consent",
-    scope: scopes,
-  });
-  res.redirect(url);
-});
-
-// ─────────────────────────────────────────────
-// CALLBACK ROUTE
-// ─────────────────────────────────────────────
-app.get("/auth/google/callback", async (req, res) => {
-  try {
-    const { tokens } = await oauth2Client.getToken(req.query.code);
-    oauth2Client.setCredentials(tokens);
-    fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2));
-    console.log("✓ Tokens saved to tokens.json");
-    res.send("✅ Google Login Success!");
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// ─────────────────────────────────────────────
-// LIST DOCS
-// ─────────────────────────────────────────────
-app.get("/list-docs", async (req, res) => {
-  try {
-    if (!fs.existsSync(TOKEN_PATH)) {
-      return res.status(401).json({ error: "Not logged in." });
-    }
-    const tokens = JSON.parse(fs.readFileSync(TOKEN_PATH));
-    oauth2Client.setCredentials(tokens);
-    const drive = google.drive({ version: "v3", auth: oauth2Client });
-
-    const response = await drive.files.list({
-      q: "mimeType='application/vnd.google-apps.document' and trashed=false",
-      fields: "files(id, name, createdTime)",
-      orderBy: "createdTime desc",
-      pageSize: 20,
-      includeItemsFromAllDrives: true,
-      supportsAllDrives: true,
-      corpora: "allDrives",
-    });
-
-    res.json(response.data.files);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// ─────────────────────────────────────────────
 // FETCH TRANSCRIPT (manual trigger)
 // ─────────────────────────────────────────────
 app.get("/fetch-transcript", async (req, res) => {
   try {
-    const result = await processMeetingTranscript(false);
-    if (!result) {
-      return res.json({ success: false, message: "No transcript found" });
-    }
-    res.json({ success: true, ...result });
+    await processAllUsers(false);
+    res.json({ success: true, message: "All users processed" });
   } catch (error) {
     console.log(error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// LIST USERS (debug)
+// ─────────────────────────────────────────────
+app.get("/list-users", async (req, res) => {
+  try {
+    const users = await getAllUserTokens();
+    res.json({ users: users.map(u => u.userId) });
+  } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
