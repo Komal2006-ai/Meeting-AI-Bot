@@ -1,14 +1,15 @@
 const { GoogleGenAI } = require("@google/genai");
 
-async function withRetry(fn, retries = 3, delayMs = 3000) {
+async function withRetry(fn, retries = 6, delayMs = 5000) {
   for (let i = 0; i < retries; i++) {
     try {
       return await fn();
     } catch (err) {
       const is503 = err?.message?.includes("503") || err?.message?.includes("UNAVAILABLE");
       if (is503 && i < retries - 1) {
-        console.log("  Gemini overloaded, retrying in " + (delayMs / 1000) + "s... (attempt " + (i + 2) + "/" + retries + ")");
-        await new Promise((res) => setTimeout(res, delayMs));
+        const waitTime = delayMs * (i + 1); // increases each attempt
+        console.log(`  Gemini overloaded, retrying in ${waitTime/1000}s... (attempt ${i + 2}/${retries})`);
+        await new Promise((res) => setTimeout(res, waitTime));
       } else {
         throw err;
       }
