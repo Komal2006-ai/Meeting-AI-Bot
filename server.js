@@ -21,9 +21,6 @@ const scopes = [
   "https://www.googleapis.com/auth/documents.readonly",
 ];
 
-// ─────────────────────────────────────────────
-// Create OAuth client for a specific user
-// ─────────────────────────────────────────────
 function createOAuthClient() {
   return new google.auth.OAuth2(
     process.env.GOOGLE_CLIENT_ID,
@@ -32,26 +29,20 @@ function createOAuthClient() {
   );
 }
 
-// ─────────────────────────────────────────────
-// LOGIN ROUTE — /auth/google?user=komal
-// ─────────────────────────────────────────────
 app.get("/auth/google", (req, res) => {
   const userId = req.query.user;
-  if (!userId) return res.status(400).send("❌ Missing ?user= parameter. Use /auth/google?user=komal");
+  if (!userId) return res.status(400).send("❌ Missing ?user= parameter.");
 
   const oauth2Client = createOAuthClient();
   const url = oauth2Client.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
     scope: scopes,
-    state: userId, // pass userId through OAuth flow
+    state: userId,
   });
   res.redirect(url);
 });
 
-// ─────────────────────────────────────────────
-// CALLBACK ROUTE
-// ─────────────────────────────────────────────
 app.get("/auth/google/callback", async (req, res) => {
   try {
     const userId = req.query.state;
@@ -59,8 +50,6 @@ app.get("/auth/google/callback", async (req, res) => {
 
     const oauth2Client = createOAuthClient();
     const { tokens } = await oauth2Client.getToken(req.query.code);
-
-    // Save tokens to Firebase under this user's ID
     await saveUserTokens(userId, tokens);
 
     console.log(`✓ Tokens saved for user: ${userId}`);
@@ -73,12 +62,12 @@ app.get("/auth/google/callback", async (req, res) => {
 
 // ─────────────────────────────────────────────
 // PROCESS ONE USER'S DRIVE
+// FIX: added `forceReprocess` flag for manual trigger
 // ─────────────────────────────────────────────
-async function processUserDrive(userId, tokens, checkRecent = false) {
+async function processUserDrive(userId, tokens, checkRecent = false, forceReprocess = false) {
   const oauth2Client = createOAuthClient();
   oauth2Client.setCredentials(tokens);
 
-  // Auto-save refreshed tokens
   oauth2Client.on("tokens", async (newTokens) => {
     const merged = { ...tokens, ...newTokens };
     await saveUserTokens(userId, merged);
@@ -108,7 +97,7 @@ async function processUserDrive(userId, tokens, checkRecent = false) {
   console.log(`  [${userId}] Files found: ${files.length}`);
 
   if (!files.length) {
-    console.log(`  [${userId}] No new docs — skipping.`);
+    console.log(`  [${userId}] No docs found — skipping.`);
     return null;
   }
 
@@ -116,8 +105,8 @@ async function processUserDrive(userId, tokens, checkRecent = false) {
   let meetingFile = null;
 
   for (const file of files) {
-    // Skip already processed docs
-    if (await isDocProcessed(file.id)) {
+    // FIX: skip dedup check when forceReprocess is true (manual trigger)
+    if (!forceReprocess && (await isDocProcessed(file.id))) {
       console.log(`  [${userId}] Already processed "${file.name}" — skipping.`);
       continue;
     }
@@ -147,10 +136,21 @@ async function processUserDrive(userId, tokens, checkRecent = false) {
     }
   }
 
-  if (!transcriptText?.trim()) return null;
+  if (!transcriptText?.trim()) {
+    console.log(`  [${userId}] No valid transcript found in any doc.`);
+    return null;
+  }
 
   const tasks = await extractTasks(transcriptText);
-  await postTasksToChannel(meetingFile.name, tasks);
+  console.log(`  [${userId}] AI extracted ${tasks.length} tasks.`);
+
+  // FIX: only mark processed AFTER both steps succeed, and only if tasks exist
+  if (!tasks.length) {
+    console.log(`  [${userId}] ⚠️  No tasks extracted — NOT marking as processed so it retries next time.`);
+    return null;
+  }
+
+  await postTasksToChannel(meetingFile.name, tasks); // if this throws, markDocProcessed won't run
   await markDocProcessed(meetingFile.id, meetingFile.name);
 
   return { fileName: meetingFile.name, tasks };
@@ -158,8 +158,9 @@ async function processUserDrive(userId, tokens, checkRecent = false) {
 
 // ─────────────────────────────────────────────
 // PROCESS ALL USERS
+// FIX: pass forceReprocess flag through
 // ─────────────────────────────────────────────
-async function processAllUsers(checkRecent = false) {
+async function processAllUsers(checkRecent = false, forceReprocess = false) {
   const users = await getAllUserTokens();
 
   if (!users.length) {
@@ -167,14 +168,14 @@ async function processAllUsers(checkRecent = false) {
     return;
   }
 
-  console.log(`  Processing ${users.length} user(s)...`);
+  console.log(`  Processing ${users.length} user(s)... [forceReprocess=${forceReprocess}]`);
 
   for (const { userId, tokens } of users) {
     try {
       console.log(`\n  Checking drive for: ${userId}`);
-      const result = await processUserDrive(userId, tokens, checkRecent);
+      const result = await processUserDrive(userId, tokens, checkRecent, forceReprocess);
       if (result) {
-        console.log(`  ✅ [${userId}] Posted ${result.tasks.length} tasks`);
+        console.log(`  ✅ [${userId}] Posted ${result.tasks.length} tasks from "${result.fileName}"`);
       }
     } catch (err) {
       console.log(`  ✗ [${userId}] Error: ${err.message}`);
@@ -184,40 +185,38 @@ async function processAllUsers(checkRecent = false) {
 
 // ─────────────────────────────────────────────
 // SCHEDULER — every 30 mins, 9am-8pm, Mon-Fri IST
+// Normal mode: dedup ON, no force
 // ─────────────────────────────────────────────
 cron.schedule("*/30 3-14 * * 1-5", async () => {
   const now = new Date();
   const istHour = (now.getUTCHours() + 5) % 24;
   const istMinute = (now.getUTCMinutes() + 30) % 60;
-  const istTime = `${istHour}:${String(istMinute).padStart(2, "0")}`;
-
-  console.log(`\n⏰ Scheduler running at ${istTime} IST`);
+  console.log(`\n⏰ Scheduler running at ${istHour}:${String(istMinute).padStart(2, "0")} IST`);
 
   try {
-    await processAllUsers(true);
+    await processAllUsers(true, false); // checkRecent=true, forceReprocess=false
   } catch (err) {
     console.log("  ✗ Scheduler error:", err.message);
   }
-}, {
-  timezone: "Asia/Kolkata"
-});
+}, { timezone: "Asia/Kolkata" });
 
 // ─────────────────────────────────────────────
-// FETCH TRANSCRIPT (manual trigger)
+// MANUAL TRIGGER — /fetch-transcript
+// ?force=true  → reprocess even already-processed docs (for testing)
+// ?force=false → normal dedup (default)
 // ─────────────────────────────────────────────
 app.get("/fetch-transcript", async (req, res) => {
   try {
-    await processAllUsers(false);
-    res.json({ success: true, message: "All users processed" });
+    const forceReprocess = req.query.force === "true";
+    console.log(`\n🔧 Manual trigger [force=${forceReprocess}]`);
+    await processAllUsers(false, forceReprocess);
+    res.json({ success: true, message: "All users processed", forceReprocess });
   } catch (error) {
     console.log(error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// ─────────────────────────────────────────────
-// LIST USERS (debug)
-// ─────────────────────────────────────────────
 app.get("/list-users", async (req, res) => {
   try {
     const users = await getAllUserTokens();
@@ -227,9 +226,6 @@ app.get("/list-users", async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────
-// Helper — extract text from doc content
-// ─────────────────────────────────────────────
 function extractTextFromContent(content) {
   let text = "";
   for (const item of content) {
@@ -249,7 +245,6 @@ function extractTextFromContent(content) {
   return text;
 }
 
-// SERVER
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
