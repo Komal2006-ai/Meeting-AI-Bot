@@ -5,83 +5,93 @@ async function postTasksToChannel(meetingTitle, tasks) {
   if (!webhookUrl) throw new Error("SLACK_WEBHOOK_URL not set in .env");
   if (!tasks.length) { console.log("  No tasks to post."); return; }
 
-  // Group tasks by owner
-  const tasksByOwner = {};
-  for (const task of tasks) {
-    const owner = task.owner || "Unassigned";
-    if (!tasksByOwner[owner]) tasksByOwner[owner] = [];
-    tasksByOwner[owner].push(task);
+  // Helper: create a rich_text table cell
+  function cell(text, bold = false) {
+    return {
+      type: "rich_text_section",
+      elements: [
+        {
+          type: "text",
+          text: text || "—",
+          ...(bold ? { style: { bold: true } } : {}),
+        },
+      ],
+    };
   }
 
-  const ownerEntries = Object.entries(tasksByOwner);
-  const chunks = [];
-  for (let i = 0; i < ownerEntries.length; i += 10) {
-    chunks.push(ownerEntries.slice(i, i + 10));
+  // Build table rows: header + one row per task
+  const headerRow = {
+    type: "rich_text_table_row",
+    cells: [cell("Assignee", true), cell("Task", true), cell("Deadline", true)],
+  };
+
+  const dataRows = tasks.map((t) => ({
+    type: "rich_text_table_row",
+    cells: [
+      cell(t.owner || "Unassigned"),
+      cell(t.task),
+      cell(t.deadline && t.deadline !== "Not specified" ? t.deadline : "—"),
+    ],
+  }));
+
+  // Slack rich_text_table supports max ~100 rows; chunk if needed
+  const CHUNK_SIZE = 50;
+  const rowChunks = [];
+  for (let i = 0; i < dataRows.length; i += CHUNK_SIZE) {
+    rowChunks.push(dataRows.slice(i, i + CHUNK_SIZE));
   }
 
-  for (let i = 0; i < chunks.length; i++) {
-    const part = chunks.length > 1 ? ` — Part ${i + 1}/${chunks.length}` : "";
+  for (let i = 0; i < rowChunks.length; i++) {
+    const part = rowChunks.length > 1 ? ` — Part ${i + 1}/${rowChunks.length}` : "";
 
-    // Build table text with fixed width columns
-    const COL1 = 22;
-    const COL2 = 45;
-    const COL3 = 12;
-
-    function pad(str, len) {
-      str = str || "";
-      return str.length > len ? str.substring(0, len - 1) + "…" : str.padEnd(len);
-    }
-
-    const header = `${pad("Assignee", COL1)}${pad("Task", COL2)}${pad("Deadline", COL3)}`;
-    const divider = "─".repeat(COL1 + COL2 + COL3);
-
-    const rows = chunks[i].flatMap(([owner, ownerTasks]) =>
-      ownerTasks.map((t, idx) => {
-        const name = idx === 0 ? owner : "";
-        const deadline = t.deadline && t.deadline !== "Not specified" ? t.deadline : "—";
-        return `${pad(name, COL1)}${pad(t.task, COL2)}${pad(deadline, COL3)}`;
-      })
-    ).join("\n");
-
-    const tableText = `\`\`\`\n${header}\n${divider}\n${rows}\n\`\`\``;
+    const payload = {
+      blocks: [
+        {
+          type: "header",
+          text: { type: "plain_text", text: `📋 Meeting Tasks${part}`, emoji: true },
+        },
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `*Meeting:* ${meetingTitle}   *Total Tasks:* ${tasks.length}`,
+          },
+        },
+        { type: "divider" },
+        {
+          // Native Slack table block
+          type: "rich_text",
+          elements: [
+            {
+              type: "rich_text_table",
+              columns: 3,                  // must match number of cells per row
+              border: 1,                   // 0 = no border, 1 = bordered (like the screenshot)
+              elements: [headerRow, ...rowChunks[i]],
+            },
+          ],
+        },
+      ],
+    };
 
     const response = await fetch(webhookUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        blocks: [
-          {
-            type: "header",
-            text: { type: "plain_text", text: `📋 Meeting Tasks${part}`, emoji: true },
-          },
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: `*Meeting:* ${meetingTitle}\n*Total Tasks:* ${tasks.length}`,
-            },
-          },
-          { type: "divider" },
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: tableText,
-            },
-          },
-        ],
-      }),
+      body: JSON.stringify(payload),
     });
 
-    if (!response.ok) throw new Error("Slack error: " + response.status);
-    console.log(`  ✅ Part ${i + 1} posted`);
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Slack error ${response.status}: ${errText}`);
+    }
 
-    if (i < chunks.length - 1) {
+    console.log(`  ✅ Part ${i + 1} posted (${rowChunks[i].length} tasks)`);
+
+    if (i < rowChunks.length - 1) {
       await new Promise((res) => setTimeout(res, 500));
     }
   }
 
-  console.log(`  ✅ ${tasks.length} tasks posted in table format`);
+  console.log(`  ✅ ${tasks.length} tasks posted as native Slack table`);
 }
 
 module.exports = { postTasksToChannel };
