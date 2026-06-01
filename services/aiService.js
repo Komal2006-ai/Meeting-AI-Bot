@@ -43,6 +43,21 @@ async function extractTasks(transcript) {
     "- Include context like client name, platform, or feature if mentioned",
     "- Start with a verb like Create, Watch, Research, Review, Build",
     "- No filler words",
+    "- ONLY include clear, explicit action items — skip small talk, acknowledgements, and vague mentions",
+    "- If someone just says 'okay', 'noted', 'I'll check', without a clear deliverable, SKIP it",
+    "- A task must have a clear owner AND a clear deliverable to be included",
+    "",
+    "GROUPING RULES:",
+    "- If the same person has multiple tasks on the same topic, COMBINE them into one task",
+    "- For example: 'Post hiring JD', 'Review hiring pipeline', 'Follow up with recruiter' → 'Drive end-to-end hiring process including JD, pipeline review and recruiter follow-up'",
+    "- Maximum 3 tasks per person unless they are clearly distinct topics",
+    "- Prefer fewer, more meaningful tasks over many small ones",
+    "",
+    "IGNORE THESE:",
+    "- Tasks that were already completed in a previous meeting",
+    "- Observations or status updates with no action needed",
+    "- Anything that is just a question with no assigned follow-up",
+    "- Administrative trivia like checking calendar invites or attendance reasons",
     "",
     "DEADLINE RULES:",
     "- Extract exact dates or timeframes mentioned",
@@ -53,9 +68,10 @@ async function extractTasks(transcript) {
     "",
     "Transcript:",
     transcript,
-  ].join("\n");
+].join("\n");
 
   return await withRetry(async () => {
+
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
